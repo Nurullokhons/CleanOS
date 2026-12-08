@@ -11,6 +11,7 @@ import android.os.Process
 import android.os.UserHandle
 import android.os.storage.StorageManager
 import android.provider.Settings
+import android.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -54,7 +55,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
     var usageGranted by remember { mutableStateOf(hasUsageAccess(context)) }
     var apps by remember { mutableStateOf(emptyList<AppUsage>()) }
     var status by remember { mutableStateOf("Готов к проверке") }
-    var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedFolderUri by remember { mutableStateOf<Uri?>(context.getSharedPreferences("cleanos", Context.MODE_PRIVATE).getString("statuses_uri", null)?.let(Uri::parse)) }
     var statusFiles by remember { mutableStateOf(emptyList<DocumentFile>()) }
     var selectedFiles by remember { mutableStateOf(setOf<Uri>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -70,10 +71,14 @@ private fun CleanOSScreen(context: ComponentActivity) {
                 context.contentResolver.takePersistableUriPermission(uri, flags)
             }
             selectedFolderUri = uri
+            context.getSharedPreferences("cleanos", Context.MODE_PRIVATE)
+                .edit().putString("statuses_uri", uri.toString()).apply()
             val folder = DocumentFile.fromTreeUri(context, uri)
-            statusFiles = folder?.listFiles()?.filter { it.isFile } ?: emptyList()
+            statusFiles = folder?.listFiles()
+                ?.filter { it.isFile && it.type?.startsWith("video/") == true }
+                ?: emptyList()
             selectedFiles = emptySet()
-            status = "В выбранной папке найдено файлов: ${statusFiles.size}"
+            status = "Папка WhatsApp подключена. Найдено видео: ${statusFiles.size}"
         }
     }
 
@@ -89,7 +94,27 @@ private fun CleanOSScreen(context: ComponentActivity) {
         status = "Проверка завершена. Найдено приложений: ${apps.size}"
     }
 
-    LaunchedEffect(Unit) { refreshApps() }
+    LaunchedEffect(Unit) {
+        refreshApps()
+        val savedUri = selectedFolderUri
+        if (savedUri != null) {
+            val folder = DocumentFile.fromTreeUri(context, savedUri)
+            statusFiles = folder?.listFiles()
+                ?.filter { it.isFile && it.type?.startsWith("video/") == true }
+                ?: emptyList()
+            if (folder == null) {
+                selectedFolderUri = null
+                context.getSharedPreferences("cleanos", Context.MODE_PRIVATE)
+                    .edit().remove("statuses_uri").apply()
+            }
+        } else {
+            val suggestedFolder = DocumentsContract.buildTreeDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Android/media/com.whatsapp/WhatsApp/Media/.Statuses"
+            )
+            folderPicker.launch(suggestedFolder)
+        }
+    }
 
     val oldApps = apps.filter {
         it.lastUsed == 0L ||
@@ -169,23 +194,33 @@ private fun CleanOSScreen(context: ComponentActivity) {
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "Это оценка, а не объём, который CleanOS уже удалил. Обычное приложение не может напрямую очищать приватный кэш других приложений.",
+                        "CleanOS может автоматически очистить только собственный кэш. Кэш других приложений Android защищает, поэтому для его очистки откроется системный экран управления памятью.",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    OutlinedButton(
+                    Button(
                         onClick = {
-                            val intent = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+                            val ownCache = runCatching {
+                                val internal = context.cacheDir.deleteRecursively()
+                                val external = context.externalCacheDir?.deleteRecursively() ?: false
+                                internal || external
+                            }.getOrDefault(false)
+                            status = if (ownCache) {
+                                "Кэш CleanOS очищен. Открываем системную очистку остальных приложений."
+                            } else {
+                                "Открываем системную очистку памяти Android."
+                            }
+                            val intent = Intent(Settings.ACTION_MANAGE_STORAGE)
                             if (intent.resolveActivity(context.packageManager) != null) {
                                 context.startActivity(intent)
                             } else {
-                                context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                                context.startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS))
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.CleaningServices, null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Открыть настройки хранилища")
+                        Text("Автоочистка кэша")
                     }
                 }
             }
@@ -237,7 +272,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
             item {
                 Text("3. WhatsApp Statuses", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Выберите папку .Statuses вручную. Обычно путь: Android/media/com.whatsapp/WhatsApp/Media/.Statuses. После выбора отметьте ненужные файлы и подтвердите удаление.",
+                    "CleanOS при первом запуске сам открывает папку видео статусов WhatsApp. Разрешение сохраняется, повторно выбирать папку не придётся.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(
@@ -246,7 +281,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
                 ) {
                     Icon(Icons.Default.FolderOpen, null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Выбрать папку статусов")
+                    Text("Выбрать папку видео статусов")
                 }
 
                 if (selectedFolderUri != null) {
@@ -329,7 +364,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
                     statusFiles = selectedFolderUri?.let { uri ->
                         DocumentFile.fromTreeUri(context, uri)
                             ?.listFiles()
-                            ?.filter { file -> file.isFile }
+                            ?.filter { file -> file.isFile && file.type?.startsWith("video/") == true }
                     } ?: emptyList()
                     selectedFiles = emptySet()
                     status = "Удалено файлов: $deleted из ${targets.size}"
