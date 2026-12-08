@@ -2,11 +2,14 @@ package com.cleanos.app
 
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
+import android.app.usage.StorageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
+import android.os.UserHandle
+import android.os.storage.StorageManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -40,7 +44,8 @@ class MainActivity : ComponentActivity() {
 private data class AppUsage(
     val packageName: String,
     val label: String,
-    val lastUsed: Long
+    val lastUsed: Long,
+    val cacheBytes: Long?
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,6 +58,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
     var statusFiles by remember { mutableStateOf(emptyList<DocumentFile>()) }
     var selectedFiles by remember { mutableStateOf(setOf<Uri>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -77,7 +83,9 @@ private fun CleanOSScreen(context: ComponentActivity) {
             status = "Разрешите доступ к статистике использования"
             return
         }
+        scanning = true
         apps = loadApps(context)
+        scanning = false
         status = "Проверка завершена. Найдено приложений: ${apps.size}"
     }
 
@@ -87,6 +95,8 @@ private fun CleanOSScreen(context: ComponentActivity) {
         it.lastUsed == 0L ||
             System.currentTimeMillis() - it.lastUsed > TimeUnit.DAYS.toMillis(7)
     }
+    val knownCacheTotal = apps.mapNotNull { it.cacheBytes }.sum()
+    val cacheStatsAvailable = apps.any { it.cacheBytes != null }
 
     Scaffold(
         topBar = {
@@ -121,23 +131,24 @@ private fun CleanOSScreen(context: ComponentActivity) {
                         Text(status, style = MaterialTheme.typography.bodyMedium)
                         Button(
                             onClick = { refreshApps() },
+                            enabled = !scanning,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Default.CleaningServices, null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Проверить телефон")
+                            Text(if (scanning) "Проверяем…" else "Проверить телефон")
                         }
                     }
                 }
             }
 
             item {
-                Text("1. Неиспользуемые приложения", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "Показываем приложения, у которых по статистике Android не было запусков более 7 дней. Отключение выполняется только вручную через системные настройки.",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Text("1. Кэш приложений", style = MaterialTheme.typography.titleMedium)
                 if (!usageGranted) {
+                    Text(
+                        "Для оценки кэша Android запрашивает специальный доступ к статистике использования.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     OutlinedButton(
                         onClick = {
                             context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
@@ -148,9 +159,47 @@ private fun CleanOSScreen(context: ComponentActivity) {
                         Spacer(Modifier.width(8.dp))
                         Text("Разрешить доступ к статистике")
                     }
-                } else if (oldApps.isEmpty()) {
-                    Text("Пока нет приложений для отображения.")
+                } else {
+                    Text(
+                        if (cacheStatsAvailable) {
+                            "Известный объём кэша установленных приложений: ${formatBytes(knownCacheTotal)}"
+                        } else {
+                            "Android не предоставил статистику кэша. Повторите проверку после выдачи разрешения."
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Это оценка, а не объём, который CleanOS уже удалил. Обычное приложение не может напрямую очищать приватный кэш других приложений.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+                            if (intent.resolveActivity(context.packageManager) != null) {
+                                context.startActivity(intent)
+                            } else {
+                                context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CleaningServices, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Открыть настройки хранилища")
+                    }
                 }
+            }
+
+            item {
+                Text("2. Неиспользуемые приложения", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Показываем приложения без запусков за последние 7 дней. Если Android не сохранил статистику за последние 30 дней, приложение также попадёт в список. Отключение или удаление выполняется вручную.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Найдено: ${oldApps.size}",
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
 
             items(oldApps, key = { it.packageName }) { app ->
@@ -164,8 +213,12 @@ private fun CleanOSScreen(context: ComponentActivity) {
                         Column(Modifier.weight(1f)) {
                             Text(app.label, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                if (app.lastUsed == 0L) "Нет данных об использовании"
+                                if (app.lastUsed == 0L) "Нет данных о запуске за 30 дней"
                                 else "Последний запуск: ${DateFormat.getDateTimeInstance().format(Date(app.lastUsed))}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                "Кэш: ${app.cacheBytes?.let(::formatBytes) ?: "нет данных"}",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -182,32 +235,9 @@ private fun CleanOSScreen(context: ComponentActivity) {
             }
 
             item {
-                Text("2. Кэш приложений", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "Android не разрешает обычному приложению напрямую удалять приватный кэш других приложений. Откройте системный раздел хранилища и используйте штатную очистку телефона.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                OutlinedButton(
-                    onClick = {
-                        val intent = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
-                        if (intent.resolveActivity(context.packageManager) != null) {
-                            context.startActivity(intent)
-                        } else {
-                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.CleaningServices, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Открыть настройки хранилища")
-                }
-            }
-
-            item {
                 Text("3. WhatsApp Statuses", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Выберите папку .Statuses вручную. Обычно она находится в Android/media/com.whatsapp/WhatsApp/Media/.Statuses. После выбора отметьте ненужные файлы и подтвердите удаление.",
+                    "Выберите папку .Statuses вручную. Обычно путь: Android/media/com.whatsapp/WhatsApp/Media/.Statuses. После выбора отметьте ненужные файлы и подтвердите удаление.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(
@@ -253,7 +283,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
                             Column(Modifier.weight(1f)) {
                                 Text(file.name ?: "Файл")
                                 Text(
-                                    "${file.length() / 1024} KB",
+                                    formatBytes(file.length()),
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -276,7 +306,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
             item {
                 HorizontalDivider()
                 Text(
-                    "CleanOS работает локально. Файлы удаляются только после выбора папки и подтверждения пользователем.",
+                    "Без рекламы, аккаунтов, аналитики и сетевых запросов. CleanOS не удаляет личные файлы без подтверждения.",
                     style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -289,8 +319,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
             title = { Text("Удалить выбранные файлы?") },
             text = {
                 Text(
-                    "Будет предпринята попытка удалить ${selectedFiles.size} файлов. " +
-                        "Это действие нельзя отменить."
+                    "Будет предпринята попытка удалить ${selectedFiles.size} файлов. Это действие нельзя отменить."
                 )
             },
             confirmButton = {
@@ -316,11 +345,6 @@ private fun CleanOSScreen(context: ComponentActivity) {
     }
 }
 
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, style = MaterialTheme.typography.titleMedium)
-}
-
 private fun hasUsageAccess(context: Context): Boolean {
     val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
     return appOps.checkOpNoThrow(
@@ -342,18 +366,42 @@ private fun loadApps(context: Context): List<AppUsage> {
             records.maxOfOrNull { it.lastTimeUsed } ?: 0L
         }
 
+    val storageManager =
+        context.getSystemService(Context.STORAGE_STATS_SERVICE) as StorageStatsManager
     val packageManager = context.packageManager
+
     return packageManager.getInstalledApplications(0)
         .filter {
             it.packageName != context.packageName &&
                 packageManager.getLaunchIntentForPackage(it.packageName) != null
         }
-        .map {
+        .map { app ->
+            val cacheBytes = runCatching {
+                storageManager.queryStatsForPackage(
+                    StorageManager.UUID_DEFAULT,
+                    app.packageName,
+                    UserHandle.getUserHandleForUid(app.uid)
+                ).cacheBytes
+            }.getOrNull()
+
             AppUsage(
-                packageName = it.packageName,
-                label = packageManager.getApplicationLabel(it).toString(),
-                lastUsed = lastUsedByPackage[it.packageName] ?: 0L
+                packageName = app.packageName,
+                label = packageManager.getApplicationLabel(app).toString(),
+                lastUsed = lastUsedByPackage[app.packageName] ?: 0L,
+                cacheBytes = cacheBytes
             )
         }
         .sortedBy { it.lastUsed }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var unit = -1
+    do {
+        value /= 1024.0
+        unit++
+    } while (value >= 1024.0 && unit < units.lastIndex)
+    return String.format(java.util.Locale.getDefault(), "%.1f %s", value, units[unit])
 }
