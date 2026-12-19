@@ -110,7 +110,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
         } else {
             val suggestedFolder = DocumentsContract.buildTreeDocumentUri(
                 "com.android.externalstorage.documents",
-                "primary:Android/media/com.whatsapp/WhatsApp/Media/.Statuses"
+                "primary:Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/Private"
             )
             folderPicker.launch(suggestedFolder)
         }
@@ -209,7 +209,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
                             } else {
                                 "Открываем системную очистку памяти Android."
                             }
-                            val intent = Intent(Settings.ACTION_MANAGE_STORAGE)
+                            val intent = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
                             if (intent.resolveActivity(context.packageManager) != null) {
                                 context.startActivity(intent)
                             } else {
@@ -272,7 +272,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
             item {
                 Text("3. WhatsApp Statuses", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "CleanOS при первом запуске сам открывает папку видео статусов WhatsApp. Разрешение сохраняется, повторно выбирать папку не придётся.",
+                    "CleanOS при первом запуске предложит доступ к папке WhatsApp Video/Private, где находятся видео статусов. Разрешение сохраняется, повторно выбирать папку не придётся.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedButton(
