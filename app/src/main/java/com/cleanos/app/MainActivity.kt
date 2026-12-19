@@ -57,7 +57,6 @@ private fun CleanOSScreen(context: ComponentActivity) {
     var status by remember { mutableStateOf("Готов к проверке") }
     var selectedFolderUri by remember { mutableStateOf<Uri?>(context.getSharedPreferences("cleanos", Context.MODE_PRIVATE).getString("statuses_uri", null)?.let(Uri::parse)) }
     var statusFiles by remember { mutableStateOf(emptyList<DocumentFile>()) }
-    var selectedFiles by remember { mutableStateOf(setOf<Uri>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
 
@@ -74,11 +73,8 @@ private fun CleanOSScreen(context: ComponentActivity) {
             context.getSharedPreferences("cleanos", Context.MODE_PRIVATE)
                 .edit().putString("statuses_uri", uri.toString()).apply()
             val folder = DocumentFile.fromTreeUri(context, uri)
-            statusFiles = folder?.listFiles()
-                ?.filter { it.isFile && it.type?.startsWith("video/") == true }
-                ?: emptyList()
-            selectedFiles = emptySet()
-            status = "Папка WhatsApp подключена. Найдено видео: ${statusFiles.size}"
+            statusFiles = folder?.listFiles()?.filter { it.isFile } ?: emptyList()
+            status = "Папка WhatsApp подключена. Можно очистить видео статусов."
         }
     }
 
@@ -99,9 +95,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
         val savedUri = selectedFolderUri
         if (savedUri != null) {
             val folder = DocumentFile.fromTreeUri(context, savedUri)
-            statusFiles = folder?.listFiles()
-                ?.filter { it.isFile && it.type?.startsWith("video/") == true }
-                ?: emptyList()
+            statusFiles = folder?.listFiles()?.filter { it.isFile } ?: emptyList()
             if (folder == null) {
                 selectedFolderUri = null
                 context.getSharedPreferences("cleanos", Context.MODE_PRIVATE)
@@ -285,55 +279,21 @@ private fun CleanOSScreen(context: ComponentActivity) {
                 }
 
                 if (selectedFolderUri != null) {
-                    Text("Найдено файлов: ${statusFiles.size}")
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = {
-                            selectedFiles = if (selectedFiles.size == statusFiles.size) {
-                                emptySet()
-                            } else {
-                                statusFiles.map { it.uri }.toSet()
-                            }
-                        }) {
-                            Text(
-                                if (selectedFiles.size == statusFiles.size) "Снять выбор"
-                                else "Выбрать все"
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Text("${selectedFiles.size} выбрано")
-                    }
-
-                    statusFiles.forEach { file ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = selectedFiles.contains(file.uri),
-                                onCheckedChange = { checked ->
-                                    selectedFiles = if (checked) {
-                                        selectedFiles + file.uri
-                                    } else {
-                                        selectedFiles - file.uri
-                                    }
-                                }
-                            )
-                            Column(Modifier.weight(1f)) {
-                                Text(file.name ?: "Файл")
-                                Text(
-                                    formatBytes(file.length()),
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                        }
-                    }
-
                     Button(
-                        onClick = { showDeleteConfirm = true },
-                        enabled = selectedFiles.isNotEmpty(),
+                        onClick = {
+                            statusFiles = DocumentFile.fromTreeUri(context, selectedFolderUri!!)
+                                ?.listFiles()?.filter { it.isFile } ?: emptyList()
+                            showDeleteConfirm = true
+                        },
+                        enabled = statusFiles.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error
                         )
                     ) {
-                        Text("Удалить выбранные файлы")
+                        Icon(Icons.Default.CleaningServices, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Удалить все видео статусов")
                     }
                 }
             }
@@ -351,25 +311,30 @@ private fun CleanOSScreen(context: ComponentActivity) {
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("Удалить выбранные файлы?") },
+            title = { Text("Очистить видео статусов WhatsApp?") },
             text = {
                 Text(
-                    "Будет предпринята попытка удалить ${selectedFiles.size} файлов. Это действие нельзя отменить."
+                    "CleanOS удалит все файлы из выбранной папки WhatsApp Video/Private. Это действие нельзя отменить."
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val targets = statusFiles.filter { selectedFiles.contains(it.uri) }
+                    val targets = selectedFolderUri?.let { uri ->
+                        DocumentFile.fromTreeUri(context, uri)
+                            ?.listFiles()?.filter { it.isFile }
+                    } ?: emptyList()
                     val deleted = targets.count { it.delete() }
+                    val remaining = selectedFolderUri?.let { uri ->
+                        DocumentFile.fromTreeUri(context, uri)
+                            ?.listFiles()?.count { it.isFile }
+                    } ?: 0
                     statusFiles = selectedFolderUri?.let { uri ->
                         DocumentFile.fromTreeUri(context, uri)
-                            ?.listFiles()
-                            ?.filter { file -> file.isFile && file.type?.startsWith("video/") == true }
+                            ?.listFiles()?.filter { it.isFile }
                     } ?: emptyList()
-                    selectedFiles = emptySet()
-                    status = "Удалено файлов: $deleted из ${targets.size}"
+                    status = "Удалено видео: $deleted. Осталось файлов: $remaining"
                     showDeleteConfirm = false
-                }) { Text("Удалить") }
+                }) { Text("Удалить всё") }
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) {
