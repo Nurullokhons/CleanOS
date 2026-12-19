@@ -3,6 +3,8 @@ package com.cleanos.app
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
 import android.app.usage.StorageStatsManager
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -34,6 +36,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,6 +62,9 @@ private fun CleanOSScreen(context: ComponentActivity) {
     var statusFiles by remember { mutableStateOf(emptyList<DocumentFile>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
+    var shizukuAvailable by remember { mutableStateOf(false) }
+    var shizukuGranted by remember { mutableStateOf(false) }
+    var maintenanceRunning by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -91,6 +97,8 @@ private fun CleanOSScreen(context: ComponentActivity) {
     }
 
     LaunchedEffect(Unit) {
+        shizukuAvailable = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        shizukuGranted = runCatching { shizukuAvailable && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
         refreshApps()
         val savedUri = selectedFolderUri
         if (savedUri != null) {
@@ -111,8 +119,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
     }
 
     val oldApps = apps.filter {
-        it.lastUsed == 0L ||
-            System.currentTimeMillis() - it.lastUsed > TimeUnit.DAYS.toMillis(7)
+        it.lastUsed > 0L && System.currentTimeMillis() - it.lastUsed > TimeUnit.DAYS.toMillis(30)
     }
     val knownCacheTotal = apps.mapNotNull { it.cacheBytes }.sum()
     val cacheStatsAvailable = apps.any { it.cacheBytes != null }
@@ -188,33 +195,57 @@ private fun CleanOSScreen(context: ComponentActivity) {
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "CleanOS может автоматически очистить только собственный кэш. Кэш других приложений Android защищает, поэтому для его очистки откроется системный экран управления памятью.",
+                        if (!shizukuAvailable) "Запусти Shizuku через беспроводную отладку, затем вернись сюда."
+                        else if (!shizukuGranted) "Shizuku запущен. Разреши CleanOS доступ к Shizuku."
+                        else "Shizuku подключён. Доступна очистка кэша и остановка приложений, не запускавшихся более 30 дней.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Button(
                         onClick = {
-                            val ownCache = runCatching {
-                                val internal = context.cacheDir.deleteRecursively()
-                                val external = context.externalCacheDir?.deleteRecursively() ?: false
-                                internal || external
-                            }.getOrDefault(false)
-                            status = if (ownCache) {
-                                "Кэш CleanOS очищен. Открываем системную очистку остальных приложений."
+                            shizukuAvailable = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+                            if (!shizukuAvailable) {
+                                status = "Сначала запусти Shizuku через беспроводную отладку."
+                            } else if (runCatching { Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED }.getOrDefault(true)) {
+                                runCatching { Shizuku.requestPermission(4101) }
+                                status = "Подтверди разрешение CleanOS в Shizuku, затем нажми кнопку ещё раз."
                             } else {
-                                "Открываем системную очистку памяти Android."
-                            }
-                            val intent = Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
-                            if (intent.resolveActivity(context.packageManager) != null) {
-                                context.startActivity(intent)
-                            } else {
-                                context.startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS))
+                                shizukuGranted = true
+                                maintenanceRunning = true
+                                Thread {
+                                    val result = runCatching {
+                                        val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30)
+                                        val stalePackages = context.packageManager.getInstalledApplications(0).filter { app ->
+                                            app.packageName != context.packageName &&
+                                                (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0 &&
+                                                context.packageManager.getLaunchIntentForPackage(app.packageName) != null &&
+                                                (apps.firstOrNull { item -> item.packageName == app.packageName }?.lastUsed ?: 0L) in 1 until cutoff
+                                        }.map { it.packageName }.filter { it.matches(Regex("[A-Za-z0-9_.]+")) }
+                                        val command = buildString {
+                                            append("pm trim-caches 999G; ")
+                                            stalePackages.forEach { pkg -> append("am force-stop ").append(pkg).append("; ") }
+                                        }
+                                        val process = Shizuku.newProcess(arrayOf("sh", "-c", command), null, null)
+                                        val output = process.inputStream.bufferedReader().use { it.readText() }
+                                        val errors = process.errorStream.bufferedReader().use { it.readText() }
+                                        val exitCode = process.waitFor()
+                                        Triple(stalePackages.size, exitCode, (output + " " + errors).trim())
+                                    }
+                                    context.runOnUiThread {
+                                        maintenanceRunning = false
+                                        status = result.fold(
+                                            { value -> if (value.second == 0) "Команда очистки кэша выполнена. Остановлено приложений старше 30 дней: " + value.first else "Ошибка Shizuku: " + value.third },
+                                            { error -> "Не удалось выполнить обслуживание: " + (error.message ?: "неизвестная ошибка") }
+                                        )
+                                    }
+                                }.start()
                             }
                         },
+                        enabled = !maintenanceRunning,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.CleaningServices, null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Автоочистка кэша")
+                        Text(if (maintenanceRunning) "Выполняется очистка…" else "Очистить кэш и остановить старые приложения")
                     }
                 }
             }
@@ -222,7 +253,7 @@ private fun CleanOSScreen(context: ComponentActivity) {
             item {
                 Text("2. Неиспользуемые приложения", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Показываем приложения без запусков за последние 7 дней. Если Android не сохранил статистику за последние 30 дней, приложение также попадёт в список. Отключение или удаление выполняется вручную.",
+                    "При обслуживании CleanOS принудительно остановит пользовательские приложения, которые не запускались более 30 дней. Системные приложения и приложения без достоверной статистики не затрагиваются.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
